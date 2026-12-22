@@ -59,7 +59,8 @@ if __name__ == "__main__":
     db.create_task("task-a", "20% off", "pricing_discount", "site/pricing")
     db.create_task("task-b", "30% off", "pricing_conflict", "site/pricing")
     db.create_task("task-c", "about",   "about_update",     "site/about")
-
+    db.create_task("task-d", "break it", "break_title", "site/about")
+    
     while True:
         started = dispatch_once()
         merged = merge_once()
