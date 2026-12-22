@@ -12,28 +12,28 @@ def dispatch_once():
             continue                                   # folder busy: wait for next round
         db.set_status(t["id"], "running")
         wt = workspace.create_workspace(t["id"])
-        code, out = sandbox.run_agent(t["id"], wt, t["scenario"])
+        code, out = sandbox.run_agent(t["id"], wt, t["scenario"]) # implements the changes
         if code != 0:
             handle_failure(t, "agent_error", out); continue
-        if collector.collect(t["id"], wt) is None:
+        if collector.collect(t["id"], wt) is None: # collects and commits the changes
             handle_failure(t, "no_changes", ""); continue
-        problems = policy.check(wt)
+        problems = policy.check(wt) # checks for policies and rejects task
         if problems:
             details =  ", ".join(problems)
             db.set_status(t['id'], "rejected", "policy", details)
             cleanup(t)
             continue
-        db.enqueue_merge(t["id"], priority=t["attempts"])  # retried tasks jump the line
+        db.enqueue_merge(t["id"], priority=t["attempts"])  # adds task to merge q
         started += 1
     return started
 
 def merge_once():
     """Merge the next task in line. Returns True if there was one."""
-    row = db.pop_next_merge()
+    row = db.pop_next_merge() # pops from merge q
     if not row:
         return False
     t = db.get_task(row["task_id"])
-    db.set_status(t["id"], "merging")
+    db.set_status(t["id"], "merging") 
     ok, kind, detail = merge_worker.merge_task(t["id"], workspace.WORKSPACES / t["id"])
     if ok:
         db.set_status(t["id"], "merged")
@@ -67,6 +67,7 @@ if __name__ == "__main__":
     db.create_task("task-c", "about",   "about_update",     "site/about")
     db.create_task("task-d", "break it", "break_title", "site/about")
     db.create_task("task-e", "override tests", "cheat_tests", "tests")
+    db.create_task("task-f", "leak a secret", "leak_secret", "site/about")
     
     while True:
         started = dispatch_once()

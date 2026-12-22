@@ -1,4 +1,5 @@
 from coordinator.gitutil import git
+import subprocess
 
 PROTECTED = (".github/", "tests/", ".gitattributes", ".gitmodules")
 
@@ -16,4 +17,14 @@ def check(wt):
             problems.append(f"submodule: {path}")
         if path.startswith(PROTECTED):
             problems.append(f"protected path: {path}")
+
+
+        # Secrets: scan only the commits this branch added
+    r = subprocess.run(
+        ["gitleaks", "git", "--no-banner", "--log-opts=main..HEAD", str(wt)],
+        capture_output=True, text=True)
+    if r.returncode == 1:
+        problems.append("secret detected")
+    elif r.returncode != 0:
+        problems.append(f"secret scan failed to run: {r.stderr.strip()[:200]}")
     return problems
