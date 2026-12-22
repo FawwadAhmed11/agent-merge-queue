@@ -88,3 +88,11 @@ def release_lease(scope):
     with connect() as conn:
         conn.execute("DELETE FROM leases WHERE scope=?", (scope,))
         return True 
+
+def get_task(task_id):
+    with connect() as conn:
+        return conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+
+def increment_attempts(task_id):
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET attempts = attempts + 1 WHERE id=?", (task_id,))

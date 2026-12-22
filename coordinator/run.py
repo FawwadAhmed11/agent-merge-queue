@@ -1,0 +1,71 @@
+import os
+from coordinator import db, workspace, sandbox, collector, merge_worker
+
+def dispatch_once():
+    """Run every queued task whose folder is free. Returns how many started."""
+    with db.connect() as conn:
+        queued = conn.execute(
+            "SELECT * FROM tasks WHERE status='queued' ORDER BY created_at").fetchall()
+    started = 0
+    for t in queued:
+        if not db.acquire_lease(t["id"], t["scope"]):
+            continue                                   # folder busy: wait for next round
+        db.set_status(t["id"], "running")
+        wt = workspace.create_workspace(t["id"])
+        code, out = sandbox.run_agent(t["id"], wt, t["scenario"])
+        if code != 0:
+            handle_failure(t, "agent_error", out); continue
+        if collector.collect(t["id"], wt) is None:
+            handle_failure(t, "no_changes", ""); continue
+        db.enqueue_merge(t["id"], priority=t["attempts"])  # retried tasks jump the line
+        started += 1
+    return started
+
+def merge_once():
+    """Merge the next task in line. Returns True if there was one."""
+    row = db.pop_next_merge()
+    if not row:
+        return False
+    t = db.get_task(row["task_id"])
+    db.set_status(t["id"], "merging")
+    ok, kind, detail = merge_worker.merge_task(t["id"], workspace.WORKSPACES / t["id"])
+    if ok:
+        db.set_status(t["id"], "merged")
+        cleanup(t)
+    else:
+        handle_failure(t, kind, detail)
+    return True
+
+def cleanup(t):
+    db.release_lease(t["scope"])
+    workspace.remove_workspace(t["id"])
+
+def handle_failure(t, kind, detail):
+    db.increment_attempts(t["id"])           
+    task = db.get_task(t["id"])              
+    if task["attempts"] < task["max_attempts"]:
+        db.set_status(task["id"], "queued", kind, detail)   # retry: back in line
+    else:
+        db.set_status(task["id"], "failed", kind, detail)   # out of tries
+    cleanup(task)                            # cleanup wants the whole row
+    
+
+    
+
+if __name__ == "__main__":
+    if os.path.exists(db.DB_PATH):
+        os.remove(db.DB_PATH)                          # fresh run every time
+    db.init_db()
+    db.create_task("task-a", "20% off", "pricing_discount", "site/pricing")
+    db.create_task("task-b", "30% off", "pricing_conflict", "site/pricing")
+    db.create_task("task-c", "about",   "about_update",     "site/about")
+
+    while True:
+        started = dispatch_once()
+        merged = merge_once()
+        if not started and not merged:
+            break                      # nothing to start, nothing to merge → done                                     # loop until nothing left to do
+
+    with db.connect() as conn:
+        for r in conn.execute("SELECT id, status, attempts, last_error_kind FROM tasks"):
+            print(dict(r))
