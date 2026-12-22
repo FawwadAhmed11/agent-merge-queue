@@ -1,5 +1,5 @@
 import os
-from coordinator import db, workspace, sandbox, collector, merge_worker
+from coordinator import db, workspace, sandbox, collector, merge_worker, policy
 
 def dispatch_once():
     """Run every queued task whose folder is free. Returns how many started."""
@@ -17,6 +17,12 @@ def dispatch_once():
             handle_failure(t, "agent_error", out); continue
         if collector.collect(t["id"], wt) is None:
             handle_failure(t, "no_changes", ""); continue
+        problems = policy.check(wt)
+        if problems:
+            details =  ", ".join(problems)
+            db.set_status(t['id'], "rejected", "policy", details)
+            cleanup(t)
+            continue
         db.enqueue_merge(t["id"], priority=t["attempts"])  # retried tasks jump the line
         started += 1
     return started
@@ -60,6 +66,7 @@ if __name__ == "__main__":
     db.create_task("task-b", "30% off", "pricing_conflict", "site/pricing")
     db.create_task("task-c", "about",   "about_update",     "site/about")
     db.create_task("task-d", "break it", "break_title", "site/about")
+    db.create_task("task-e", "override tests", "cheat_tests", "tests")
     
     while True:
         started = dispatch_once()

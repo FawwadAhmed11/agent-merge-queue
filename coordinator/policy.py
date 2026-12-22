@@ -1,0 +1,19 @@
+from coordinator.gitutil import git
+
+PROTECTED = (".github/", "tests/", ".gitattributes", ".gitmodules")
+
+def check(wt):
+    """Return a list of problems with the agent's changes. Empty list = OK."""
+    problems = []
+    # --raw lists each changed file with its mode: ":100644 120000 abc def A\tpath"
+    raw = git(wt, "diff", "--raw", "--no-renames", "main...HEAD")
+    for line in raw.splitlines():
+        meta, path = line.split("\t", 1)
+        new_mode = meta.split()[1]
+        if new_mode == "120000":
+            problems.append(f"symlink: {path}")
+        if new_mode == "160000":
+            problems.append(f"submodule: {path}")
+        if path.startswith(PROTECTED):
+            problems.append(f"protected path: {path}")
+    return problems
