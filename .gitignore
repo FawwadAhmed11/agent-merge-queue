@@ -1,2 +1,3 @@
 .venv/
 coordinator.db*
+__pycache__/
