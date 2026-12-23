@@ -1,5 +1,6 @@
 import os
 from coordinator import db, workspace, sandbox, collector, merge_worker, policy
+from coordinator.tracing import tracer, provider
 
 def dispatch_once():
     """Run every queued task whose folder is free. Returns how many started."""
@@ -10,21 +11,26 @@ def dispatch_once():
     for t in queued:
         if not db.acquire_lease(t["id"], t["scope"]):
             continue                                   # folder busy: wait for next round
-        db.set_status(t["id"], "running")
-        wt = workspace.create_workspace(t["id"])
-        code, out = sandbox.run_agent(t["id"], wt, t["scenario"]) # implements the changes
-        if code != 0:
-            handle_failure(t, "agent_error", out); continue
-        if collector.collect(t["id"], wt) is None: # collects and commits the changes
-            handle_failure(t, "no_changes", ""); continue
-        problems = policy.check(wt) # checks for policies and rejects task
-        if problems:
-            details =  ", ".join(problems)
-            db.set_status(t['id'], "rejected", "policy", details)
-            cleanup(t)
-            continue
-        db.enqueue_merge(t["id"], priority=t["attempts"])  # adds task to merge q
-        started += 1
+        with tracer.start_as_current_span("dispatch", attributes={"task.id": t['id']}):
+
+            db.set_status(t["id"], "running")
+            wt = workspace.create_workspace(t["id"])
+            with tracer.start_as_current_span("sandbox.run"):
+                code, out = sandbox.run_agent(t["id"], wt, t["scenario"]) # implements the changes
+                if code != 0:
+                    handle_failure(t, "agent_error", out); continue
+            with tracer.start_as_current_span("collector"):
+                if collector.collect(t["id"], wt) is None: # collects and commits the changes
+                    handle_failure(t, "no_changes", ""); continue
+            with tracer.start_as_current_span("policy.check"):
+                problems = policy.check(wt) # checks for policies and rejects task
+                if problems:
+                    details =  ", ".join(problems)
+                    db.set_status(t['id'], "rejected", "policy", details)
+                    cleanup(t)
+                    continue
+            db.enqueue_merge(t["id"], priority=t["attempts"])  # adds task to merge q
+            started += 1
     return started
 
 def merge_once():
@@ -33,13 +39,16 @@ def merge_once():
     if not row:
         return False
     t = db.get_task(row["task_id"])
-    db.set_status(t["id"], "merging") 
-    ok, kind, detail = merge_worker.merge_task(t["id"], workspace.WORKSPACES / t["id"])
-    if ok:
-        db.set_status(t["id"], "merged")
-        cleanup(t)
-    else:
-        handle_failure(t, kind, detail)
+    with tracer.start_as_current_span("merge", attributes={"task.id": t['id']}) as merge_span:
+        db.set_status(t["id"], "merging") 
+        ok, kind, detail = merge_worker.merge_task(t["id"], workspace.WORKSPACES / t["id"])
+        if ok:
+            db.set_status(t["id"], "merged")
+            cleanup(t)
+            merge_span.set_attribute("result", "merged")
+        else:
+            handle_failure(t, kind, detail)
+            merge_span.set_attribute("result", kind)
     return True
 
 def cleanup(t):
@@ -68,7 +77,7 @@ if __name__ == "__main__":
     db.create_task("task-d", "break it", "break_title", "site/about")
     db.create_task("task-e", "override tests", "cheat_tests", "tests")
     db.create_task("task-f", "leak a secret", "leak_secret", "site/about")
-    
+
     while True:
         started = dispatch_once()
         merged = merge_once()
@@ -78,3 +87,5 @@ if __name__ == "__main__":
     with db.connect() as conn:
         for r in conn.execute("SELECT id, status, attempts, last_error_kind FROM tasks"):
             print(dict(r))
+
+    provider.shutdown()

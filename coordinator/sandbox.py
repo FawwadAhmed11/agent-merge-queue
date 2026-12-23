@@ -1,5 +1,6 @@
 import subprocess
 from pathlib import Path
+import os
 
 AGENTS_DIR = Path("agents").resolve()
 IMAGE = "python:3.12-slim"
@@ -8,7 +9,7 @@ RUNTIME = None          # later in Lima: "runsc" (gVisor)
 def run_agent(task_id, wt: Path, scenario: str, timeout=60):
     name = f"agent-{task_id}"
     cmd = ["docker", "run", "--rm", "--name", name,
-           "--network=none", "--user", "1000:1000",
+           "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
            "--memory=256m", "--cpus=0.5", "--pids-limit=128",
            "--read-only", "--tmpfs", "/tmp",
            "-v", f"{wt}:/workspace",
