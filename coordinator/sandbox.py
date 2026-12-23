@@ -4,7 +4,7 @@ import os
 
 AGENTS_DIR = Path("agents").resolve()
 IMAGE = "python:3.12-slim"
-RUNTIME = None          # later in Lima: "runsc" (gVisor)
+RUNTIME = os.environ.get("SANDBOX_RUNTIME")
 
 def run_agent(task_id, wt: Path, scenario: str, timeout=60):
     name = f"agent-{task_id}"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DEMO="${1:-../demo-site}"            # where to create it (default: next to this project)
+rm -rf "$(dirname "$DEMO")/workspaces"
 rm -rf "$DEMO" && mkdir -p "$DEMO" && cd "$DEMO"
 git init -q -b main
 
@@ -15,6 +16,6 @@ def test_every_page_has_title():
         assert "<title>" in page.read_text(), f"{page} missing <title>"
 EOF
 
-git add -A && git commit -qm "initial site"
+git add -A && git -c user.name=demo -c user.email=demo@local commit -qm "initial site"
 git config gc.auto 0                  # no surprise cleanup mid-merge
 echo "demo repo ready at $DEMO"
