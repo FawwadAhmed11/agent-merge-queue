@@ -1,4 +1,4 @@
-# Parallel Agent Git Coordinator
+# Agent Merge Queue
 
 A small system that lets many AI coding agents edit the same repo at once and still merge their work into `main` cleanly and safely.
 
