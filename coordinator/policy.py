@@ -19,7 +19,7 @@ def check(wt):
             problems.append(f"protected path: {path}")
 
 
-        # Secrets: scan only the commits this branch added
+    # Secrets: scan only the commits this branch added
     r = subprocess.run(
         ["gitleaks", "git", "--no-banner", "--log-opts=main..HEAD", str(wt)],
         capture_output=True, text=True)

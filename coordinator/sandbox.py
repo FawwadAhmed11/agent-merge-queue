@@ -6,7 +6,7 @@ AGENTS_DIR = Path("agents").resolve()
 IMAGE = "python:3.12-slim"
 RUNTIME = os.environ.get("SANDBOX_RUNTIME")
 
-def run_agent(task_id, wt: Path, scenario: str, timeout=60):
+def run_agent(task_id, wt: Path, scenario: str, path="", timeout=60):
     name = f"agent-{task_id}"
     cmd = ["docker", "run", "--rm", "--name", name,
            "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -15,7 +15,9 @@ def run_agent(task_id, wt: Path, scenario: str, timeout=60):
            "-v", f"{wt}:/workspace",
            "-v", f"{wt}/.git:/workspace/.git:ro",
            "-v", f"{AGENTS_DIR}:/agents:ro",
+           "-e", f"TASK_PATH={path}",          # tells the agent which folder it owns
            "-w", "/workspace"]
+
     if RUNTIME:
         cmd += ["--runtime", RUNTIME]
     cmd += [IMAGE, "python", f"/agents/{scenario}.py"]

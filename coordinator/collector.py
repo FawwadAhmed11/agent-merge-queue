@@ -3,13 +3,13 @@ from coordinator.gitutil import git
 
 def collect(task_id, wt: Path):
     """Commit the agent's changes. Returns the commit id, or None if nothing changed."""
-    # 1. Safety check: the .git pointer must still point at this task's drawer
+    # 1. Safety check: the .git pointer must still point at this task's wt
     pointer = (wt / ".git").read_text().strip()
     if not pointer.endswith(f"worktrees/{task_id}"):
         raise RuntimeError(f"{task_id}: .git pointer tampered: {pointer}")
 
-    # 2. YOUR TURN: if the agent changed nothing, return None
-    #    Hint: git(wt, "status", "--porcelain") returns "" when there are no changes
+    # 2. if the agent changed nothing, return None
+    #     returns "" when there are no changes
     changes = git(wt, "status", "--porcelain")
     if not changes:
         return None 
