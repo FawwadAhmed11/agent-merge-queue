@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  scenarios:
+    runs-on: ubuntu-latest
+
+    services:
+      jaeger:                                  # trace collector, so span exports don't error
+        image: jaegertracing/jaeger:latest
+        ports:
+          - 4318:4318
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gitleaks
+        run: |
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
+          sudo mv gitleaks /usr/local/bin/
+          gitleaks version
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Pre-pull the sandbox image
+        run: docker pull python:3.12-slim
+
+      - name: Run the 12 scenarios
+        run: |
+          ./scripts/make_demo_repo.sh
+          python -m coordinator.run
