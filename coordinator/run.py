@@ -1,7 +1,7 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-
+import sys
 from coordinator import db, workspace, sandbox, collector, merge_worker, policy
 from coordinator.tracing import tracer, provider
 
@@ -9,7 +9,11 @@ REPO_ID = "demo-site"
 WORKERS = int(os.environ.get("WORKERS", "4"))   # how many agents run at once
 pool = ThreadPoolExecutor(max_workers=WORKERS)
 running = []                                    # futures = receipts for agents in progress
-
+EXPECTED = {"task-a": "merged", "task-b": "merged", "task-c": "merged", "task-d": "failed", 
+            "task-e": "rejected", "task-f": "rejected", "task-g": "merged", 
+            "task-h": "merged", "task-i": "merged", "task-j": "merged", 
+            "task-k": "merged", "task-l": "merged"
+        }
 
 def agent_phase(t, wt):
     """Everything one agent needs after its worktree exists. Runs in a pool thread."""
@@ -125,10 +129,17 @@ if __name__ == "__main__":
         time.sleep(0.2)
     pool.shutdown()
     elapsed = time.perf_counter() - t0
-
+    failed = []
     with db.connect() as conn:
         for r in conn.execute("SELECT id, status, attempts, last_error_kind FROM tasks"):
-            print(dict(r))
+            res = dict(r)
+            print(res)
+            if EXPECTED[res['id']] != res['status']:
+                failed.append(res['id'])
+                
     print(f"workers={WORKERS} took {elapsed:.1f}s")
 
     provider.shutdown()                                # flush spans to Jaeger
+    if failed:
+        print(f"FAILED: unexpected status for {failed}")
+        sys.exit(1)
