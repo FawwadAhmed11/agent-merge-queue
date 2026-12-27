@@ -9,6 +9,12 @@ on:
 jobs:
   scenarios:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false                 # if one runtime fails, still finish the other
+      matrix:
+        runtime: [runc, runsc]         # runc = plain Docker, runsc = gVisor
+    env:
+      SANDBOX_RUNTIME: ${{ matrix.runtime }}
 
     services:
       jaeger:                                  # trace collector, so span exports don't error
@@ -24,6 +30,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'  # only in the gVisor copy of the job
+        run: |
+          URL=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+          wget -q "$URL/gvisor.tar.zstd" "$URL/gvisor.tar.zstd.sha512"
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          sudo /usr/local/bin/runsc install
+          sudo systemctl reload docker
+          docker run --rm --runtime=runsc python:3.12-slim uname -r
 
       - name: Install gitleaks
         run: |

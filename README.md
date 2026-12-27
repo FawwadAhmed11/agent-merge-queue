@@ -1,5 +1,7 @@
 # Agent Merge Queue
 
+[![CI](https://github.com/FawwadAhmed11/agent-merge-queue/actions/workflows/ci.yaml/badge.svg)](https://github.com/FawwadAhmed11/agent-merge-queue/actions/workflows/ci.yaml)
+
 A small system that lets many AI coding agents edit the same repo at once and still merge their work into `main` cleanly and safely.
 
 Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry.
@@ -43,6 +45,8 @@ docker run -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:lat
 SANDBOX_RUNTIME=runsc python3 -m coordinator.run     # omit SANDBOX_RUNTIME for plain Docker
 WORKERS=1 python3 -m coordinator.run                 # compare: one agent at a time (default is 4)
 ```
+CI runs all 12 scenarios on every push with plain Docker, and fails if any result differs from what's expected.
+
 `../demo-site` and `../workspaces` are created at runtime and are not part of this repo. Re-running `make_demo_repo.sh` resets both.
 
 ### Expected output
@@ -50,7 +54,7 @@ WORKERS=1 python3 -m coordinator.run                 # compare: one agent at a t
 {'id': 'task-a', 'status': 'merged',   'attempts': 0, 'last_error_kind': None}
 {'id': 'task-b', 'status': 'merged',   'attempts': 0, 'last_error_kind': None}
 {'id': 'task-c', 'status': 'merged',   'attempts': 0, 'last_error_kind': None}
-{'id': 'task-d', 'status': 'failed',   'attempts': 3, 'last_error_kind': 'test_fail'}
+{'id': 'task-d', 'status': 'failed',   'attempts': 3, 'last_error_kind': 'pretest_fail'}
 {'id': 'task-e', 'status': 'rejected', 'attempts': 0, 'last_error_kind': 'policy'}
 {'id': 'task-f', 'status': 'rejected', 'attempts': 0, 'last_error_kind': 'policy'}
 {'id': 'task-g', 'status': 'merged',   'attempts': 0, 'last_error_kind': None}
