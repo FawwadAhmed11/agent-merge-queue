@@ -45,7 +45,7 @@ docker run -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:lat
 SANDBOX_RUNTIME=runsc python3 -m coordinator.run     # omit SANDBOX_RUNTIME for plain Docker
 WORKERS=1 python3 -m coordinator.run                 # compare: one agent at a time (default is 4)
 ```
-CI runs all 12 scenarios on every push with plain Docker, and fails if any result differs from what's expected.
+CI runs all 12 scenarios on every push under both plain Docker (runc) and gVisor (runsc), and fails if any result differs from what's expected.
 
 `../demo-site` and `../workspaces` are created at runtime and are not part of this repo. Re-running `make_demo_repo.sh` resets both.
 
@@ -70,6 +70,7 @@ coordinator/   run.py (loop), db.py, workspace.py, sandbox.py, collector.py,
 agents/        scripted agents, one per scenario, plus run_tests.py
 scripts/       make_demo_repo.sh
 docs/          architecture diagram
+.github/       CI workflow (runc + gVisor matrix)
 ```
 
 ## Failure modes and how they're handled
