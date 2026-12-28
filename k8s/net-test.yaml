@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: net-test
+  labels:
+    app: sandbox            # the NetworkPolicy targets this label
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  containers:
+    - name: test
+      image: busybox
+      # Each check runs twice: right at start, and again after 5 s.
+      # IP = raw TCP connect to port 80 (no DNS). DNS = a name lookup.
+      # Testing twice shows whether the policy is in place from the first moment, or only a bit later.
+      command: ["sh", "-c", "for t in start after-5s; do nc -w 3 1.1.1.1 80 </dev/null && echo \"$t IP: reachable\" || echo \"$t IP: blocked\"; nslookup example.com >/dev/null 2>&1 && echo \"$t DNS: reachable\" || echo \"$t DNS: blocked\"; sleep 5; done"]

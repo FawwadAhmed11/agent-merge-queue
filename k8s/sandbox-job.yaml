@@ -1,0 +1,47 @@
+# One agent run as a K8s Job: the K8s version of sandbox.py's `docker run`.
+# __ROOT__, __TASK__, __UID__ are filled in by sed when applying (see README).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-__TASK__
+spec:
+  backoffLimit: 0                    # don't retry: the coordinator decides retries
+  activeDeadlineSeconds: 60          # = timeout + docker kill
+  template:
+    metadata:
+      labels:
+        app: sandbox                 # deny-all NetworkPolicy applies too (second layer)
+    spec:
+      runtimeClassName: gvisor-nonet # = --runtime=runsc + --network=none
+      restartPolicy: Never
+      automountServiceAccountToken: false   # no K8s API credentials inside the sandbox
+      securityContext:
+        runAsUser: __UID__           # = --user
+        runAsGroup: __UID__
+      containers:
+        - name: agent
+          image: python:3.12-slim
+          command: ["python", "/agents/slow_edit.py"]
+          workingDir: /workspace     # = -w /workspace
+          env:
+            - name: TASK_PATH
+              value: site/page-1
+          resources:
+            limits: {memory: "256Mi", cpu: "500m"}   # = --memory=256m --cpus=0.5
+          securityContext:
+            readOnlyRootFilesystem: true             # = --read-only
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace}
+            - {name: gitptr, mountPath: /workspace/.git, readOnly: true}   # = .git:ro
+            - {name: agents, mountPath: /agents, readOnly: true}
+            - {name: tmp, mountPath: /tmp}                                  # = --tmpfs /tmp
+      volumes:
+        - name: workspace
+          hostPath: {path: __ROOT__/workspaces/__TASK__, type: Directory}
+        - name: gitptr
+          hostPath: {path: __ROOT__/workspaces/__TASK__/.git, type: File}
+        - name: agents
+          hostPath: {path: __ROOT__/agent-merge-queue/agents, type: Directory}
+        - name: tmp
+          emptyDir: {medium: Memory}
