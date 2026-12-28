@@ -1,0 +1,29 @@
+groups:
+  - name: agent-merge-queue-slo
+    rules:
+      # SLI: share of tasks that reached a final state within 60 s, over the last 5 minutes.
+      # le="60.0", not "60": prometheus_client writes bucket bounds as floats.
+      - record: sli:tasks_within_60s:ratio_5m
+        expr: |
+          sum(rate(task_seconds_to_final_bucket{le="60.0"}[5m]))
+          /
+          sum(rate(task_seconds_to_final_count[5m]))
+
+      # SLO: 95% of tasks reach a final state within 60 s (pages a human)
+      - alert: TaskLatencySLOBreached
+        expr: sli:tasks_within_60s:ratio_5m < 0.95
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Fewer than 95% of tasks finished within 60 s (last 5 min)"
+          description: "SLI is {{ $value | humanizePercentage }}. Check tasks_waiting_for_lock: path-lock contention is the usual bottleneck."
+
+      # Early warning: tasks are piling up waiting for a path lock (leading indicator)
+      - alert: TasksBackingUp
+        expr: tasks_waiting_for_lock > 20
+        for: 1m
+        labels:
+          severity: warn
+        annotations:
+          summary: "More than 20 tasks waiting for a path lock for 1 minute"

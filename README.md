@@ -4,7 +4,7 @@
 
 A small system that lets many AI coding agents edit the same repo at once and still merge their work into `main` cleanly and safely.
 
-Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry.
+Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts.
 
 ![architecture](docs/architecture.png)
 
@@ -21,6 +21,7 @@ Agents run in parallel, each on its own git worktree inside a gVisor sandbox wit
 | 6 | **Merge worker** (`merge_worker.py`) | One at a time per repo, while agents keep running: `rebase main` → re-run tests **in the sandbox** → `merge --ff-only`. |
 | 7 | **State** (`db.py`) | SQLite: `tasks`, `path_locks` (PK `(repo_id, path)` = one owner, `expires_at`), `merge_queue` (per `repo_id`; priority, then FIFO). The data model is multi-repo; the POC runs one repo. |
 | 8 | **Tracing** (`tracing.py`) | OTel spans per task (`dispatch` → `sandbox.run`, `collector`, `policy.check`; `merge` with `result`), sent to Jaeger. |
+| 9 | **Metrics** (`run.py`) | Prometheus metrics on `:8000/metrics`: tasks finished by outcome, time from submit to final state, merge-queue depth and tasks waiting for a lock. |
 
 ## Run it
 
@@ -44,6 +45,13 @@ docker run -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:lat
 ./scripts/make_demo_repo.sh                          # creates ../demo-site (the repo agents edit)
 SANDBOX_RUNTIME=runsc python3 -m coordinator.run     # omit SANDBOX_RUNTIME for plain Docker
 WORKERS=1 python3 -m coordinator.run                 # compare: one agent at a time (default is 4)
+```
+
+**Serve mode** (metrics, SLO and alerts):
+```bash
+cd monitoring && docker compose up -d && cd ..       # Prometheus :9090, Grafana :3000
+./scripts/make_demo_repo.sh && python3 -m coordinator.run serve                    # normal load: 1 task / 2 s
+./scripts/make_demo_repo.sh && LOAD_INTERVAL=0.5 python3 -m coordinator.run serve  # overload: 1 task / 0.5 s
 ```
 CI runs all 12 scenarios on every push under both plain Docker (runc) and gVisor (runsc), and fails if any result differs from what's expected.
 
@@ -69,7 +77,8 @@ coordinator/   run.py (loop), db.py, workspace.py, sandbox.py, collector.py,
                policy.py, merge_worker.py, gitutil.py, tracing.py
 agents/        scripted agents, one per scenario, plus run_tests.py
 scripts/       make_demo_repo.sh
-docs/          architecture diagram
+monitoring/    Prometheus + Grafana compose, scrape config, SLO + alert rules
+docs/          architecture diagram, monitoring screenshots
 .github/       CI workflow (runc + gVisor matrix)
 ```
 
@@ -101,6 +110,41 @@ docs/          architecture diagram
 
 Startup is only part of gVisor's cost. Syscall-heavy work (lots of file I/O) pays more.
 
+## Metrics, SLO and an overload test
+
+Serve mode keeps the system busy: a load generator submits a task every `LOAD_INTERVAL` seconds (default 2), drawn from a mix of scenarios that stay valid when repeated (slow edits, a broken change, a secret leak, a test-weakening change). The coordinator exports:
+
+| Metric | Type | What it answers |
+|---|---|---|
+| `tasks_finished_total{outcome}` | Counter | How many tasks merged, failed or were rejected |
+| `task_seconds_to_final` | Histogram | How long from submit to a final state (the user-facing latency) |
+| `merge_queue_depth` | Gauge | How many tasks are waiting to merge |
+| `tasks_waiting_for_lock` | Gauge | How many tasks are queued, waiting for a path lock |
+
+**SLO:** 95% of tasks reach a final state within 60 s, measured over 5 minutes (`monitoring/alerts.yml`). `TaskLatencySLOBreached` pages when it's broken for 1 minute; `TasksBackingUp` warns when more than 20 tasks wait for a lock.
+
+**At normal load** (1 task every 2 s), the SLI holds at 1.0: every task finishes within 60 s.
+
+![SLI healthy at 1.0](docs/slo-healthy.png)
+
+**Overload** (1 task every 0.5 s, so 2 tasks/s in). The SLI fell from 1.0 to 0.70 and the SLO alert fired:
+
+![SLO alert firing at 0.70](docs/slo-alert-firing.png)
+
+**What the overload showed:**
+
+1. **My first backlog alert watched the wrong place.** I expected the serial merge worker to be the bottleneck and alerted on `merge_queue_depth > 5`. During the overload it stayed between 0 and 2, so that alert never fired while the SLO was breached. The merge worker was mostly idle.
+
+   ![merge queue depth stays at 0 to 2](docs/merge-queue-depth.png)
+
+2. **The real bottleneck is path-lock contention.** The demo repo has 7 lockable paths, and a task holds its lock from dispatch until merge. So at most 7 tasks run at once, and the rest wait in `queued`. After adding `tasks_waiting_for_lock`, the backlog climbed steadily, by about 0.5 tasks/s (0 to ~88 in 3 minutes):
+
+   ![tasks waiting for a lock climbs steadily](docs/tasks-waiting-for-lock.png)
+
+3. **Measured capacity: about 1.5 tasks/s** on this workload (2 in, backlog grows by 0.5/s). Any sustained load above that breaks the SLO eventually.
+
+4. **Leading vs. lagging.** The backlog gauge rises as soon as arrivals outpace completions; the latency SLI only drops once tasks have already waited 60 s. So `TasksBackingUp` is the early warning and the SLO page is the backstop. The SLO caught the overload even when my internal metric was wrong, which is why it's the one that pages.
+
 ## Design tradeoffs
 
 **SQLite, not Kafka.** One host, a handful of merges per hour, and I need to query state ("why did task-d fail?"), which a table does well and a log doesn't. With multiple coordinator hosts I'd move to Postgres (`SELECT … FOR UPDATE SKIP LOCKED`) or SQS FIFO grouped by repo, since the merge queue needs per-repo ordering more than raw throughput.
@@ -111,6 +155,8 @@ Startup is only part of gVisor's cost. Syscall-heavy work (lots of file I/O) pay
 
 **gVisor, not Firecracker.** gVisor needs no KVM, so it runs in my Lima VM and on ordinary cloud nodes, and costs about +35 ms per sandbox start. Its cost shows up on syscall-heavy work. Firecracker gives a stronger boundary (its own kernel per VM) and fast snapshot restore, but needs KVM and more plumbing. The sandbox sits behind one function (`run_agent`), so swapping in Firecracker or a hosted provider like E2B only changes that function.
 
+**Pessimistic path locks, not optimistic merging.** A task locks its path before the agent runs and holds it until merge. The alternative is to let every agent run and only catch conflicts at rebase. Optimistic would be faster here, since a scripted agent's retry costs 2 s. With a real LLM agent a retry costs minutes and tokens, so waiting for a lock is usually cheaper than throwing work away. The overload test shows the price: lock contention, not merging, caps throughput.
+
 **Scripted agents.** The goal is the merge and safety infrastructure, not the agent. Scripted agents trigger each failure (conflict, broken test, cheating, secret leak) deterministically, for free, every run. A real LLM agent is the next step, and the scripted ones stay as regression tests.
 
 ## Limitations
@@ -118,10 +164,13 @@ Startup is only part of gVisor's cost. Syscall-heavy work (lots of file I/O) pay
 - Single host and single repo (the data model already carries `repo_id`).
 - Scripted agents and a toy test suite stand in for a real LLM and a real build pipeline.
 - Benchmarks are small samples on an Apple Silicon Mac inside a Lima VM.
+- The overload numbers come from one run of a synthetic task mix, with heavy contention on 7 paths.
 
 ## What I'd do next
 
-- **Merge trains:** test several queued changes together to raise per-repo merge throughput, the bottleneck once agents run in parallel.
+- **Backpressure:** reject or delay new tasks when `tasks_waiting_for_lock` is high, instead of letting the backlog grow without limit.
+- **Shorter lock holds:** lock finer-grained paths, or release a lock once the change is in the merge queue, since that's where contention actually showed up.
+- **Merge trains:** test several queued changes together to raise per-repo merge throughput. The overload test showed merging isn't the bottleneck yet, so this comes after lock contention is fixed.
 - **Multi-host:** shard merge queues by repo, one merger per repo via a lease; the final `git push` is a compare-and-swap, so a race causes a retry, never a bad merge.
 - **Retry only retryable errors:** conflicts and flaky tests retry; deterministic test failures go back to the agent with the error output.
 - **One trace per task:** store the trace context in the DB so dispatch, merge and retries share one timeline.

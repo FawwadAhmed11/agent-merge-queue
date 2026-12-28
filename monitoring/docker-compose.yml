@@ -1,0 +1,16 @@
+# Prometheus (collects + alerts) and Grafana (graphs).
+# network_mode: host = the containers share the VM's network, so they can reach
+# the coordinator's metrics at localhost:8000 without extra setup (Linux only).
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    network_mode: host                 # UI at http://localhost:9090
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+
+  grafana:
+    image: grafana/grafana:latest
+    network_mode: host                 # UI at http://localhost:3000 (admin / admin)
+    volumes:
+      - ./grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro

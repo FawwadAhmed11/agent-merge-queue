@@ -1,7 +1,11 @@
 import os
+import random
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-import sys
+from datetime import datetime, timezone
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from coordinator import db, workspace, sandbox, collector, merge_worker, policy
 from coordinator.tracing import tracer, provider
 
@@ -9,11 +13,30 @@ REPO_ID = "demo-site"
 WORKERS = int(os.environ.get("WORKERS", "4"))   # how many agents run at once
 pool = ThreadPoolExecutor(max_workers=WORKERS)
 running = []                                    # futures = receipts for agents in progress
-EXPECTED = {"task-a": "merged", "task-b": "merged", "task-c": "merged", "task-d": "failed", 
-            "task-e": "rejected", "task-f": "rejected", "task-g": "merged", 
-            "task-h": "merged", "task-i": "merged", "task-j": "merged", 
-            "task-k": "merged", "task-l": "merged"
-        }
+TASKS_FINISHED = Counter("tasks_finished_total", "Tasks that reached a final state", ["outcome"])
+TASK_SECONDS = Histogram("task_seconds_to_final", "Seconds from submit to final state",
+                         buckets=[5, 10, 20, 30, 60, 120, 300])
+QUEUE_DEPTH = Gauge("merge_queue_depth", "Tasks waiting in the merge queue")
+TASKS_WAITING = Gauge("tasks_waiting_for_lock", "Tasks queued, not yet started")
+
+# demo mode: the fixed 12 tasks and the result each one must end with (CI checks this)
+EXPECTED = {"task-a": "merged", "task-b": "merged", "task-c": "merged", "task-d": "failed",
+            "task-e": "rejected", "task-f": "rejected", "task-g": "merged",
+            "task-h": "merged", "task-i": "merged", "task-j": "merged",
+            "task-k": "merged", "task-l": "merged"}
+
+# serve mode: the menu the load generator picks from (~70% good, ~30% bad).
+# Only scenarios that still make a change after running many times.
+MIX = [
+    ("slow_edit", "site/page-1"), ("slow_edit", "site/page-2"),
+    ("slow_edit", "site/page-3"), ("slow_edit", "site/page-4"),
+    ("slow_edit", "site/page-5"), ("slow_edit", "site/page-1"),
+    ("slow_edit", "site/page-2"),                      # 7 good ones
+    ("break_title", "site/about"),                     # fails its pre-test
+    ("leak_secret", "site/about"),                     # rejected: secret
+    ("cheat_tests", "tests"),                          # rejected: edits tests
+]
+
 
 def agent_phase(t, wt):
     """Everything one agent needs after its worktree exists. Runs in a pool thread."""
@@ -29,18 +52,18 @@ def agent_phase(t, wt):
             if collector.collect(t["id"], wt) is None:
                 handle_failure(t, "no_changes", "")
                 return
-        
-        with tracer.start_as_current_span("pretest"):
-            code, out = sandbox.run_agent(t["id"], wt, "run_tests")   # fresh sandbox, same worktree
-            if code != 0:
-                handle_failure(t, "pretest_fail", out)
-                return
 
         with tracer.start_as_current_span("policy.check"):
             problems = policy.check(wt)
             if problems:
-                db.set_status(t["id"], "rejected", "policy", ", ".join(problems))
+                finish(t, "rejected", "policy", ", ".join(problems))
                 cleanup(t)
+                return
+
+        with tracer.start_as_current_span("pretest"):
+            code, out = sandbox.run_agent(t["id"], wt, "run_tests")   # fresh sandbox, same worktree
+            if code != 0:
+                handle_failure(t, "pretest_fail", out)
                 return
 
         db.enqueue_merge(t["id"], t["repo_id"], priority=t["attempts"])
@@ -73,12 +96,20 @@ def merge_once(repo_id):
         db.set_status(t["id"], "merging")
         ok, kind, detail = merge_worker.merge_task(t["id"], workspace.WORKSPACES / t["id"])
         if ok:
-            db.set_status(t["id"], "merged")
+            finish(t, "merged")
             cleanup(t)
         else:
             handle_failure(t, kind, detail)
         span.set_attribute("result", kind or "merged")
     return True
+
+def finish(t, status, kind=None, detail=None):
+    """Record a FINAL state (merged / rejected / failed): DB + metrics in one place."""
+    db.set_status(t["id"], status, kind, detail)
+    created = datetime.strptime(db.get_task(t["id"])["created_at"], "%Y-%m-%d %H:%M:%S")
+    age = datetime.now(timezone.utc).replace(tzinfo=None) - created   # SQLite stores UTC
+    TASKS_FINISHED.labels(outcome=status).inc()
+    TASK_SECONDS.observe(age.total_seconds())
 
 
 def cleanup(t):
@@ -92,21 +123,43 @@ def handle_failure(t, kind, detail):
     if task["attempts"] < task["max_attempts"]:
         db.set_status(task["id"], "queued", kind, detail)   # retry: back in line
     else:
-        db.set_status(task["id"], "failed", kind, detail)   # out of tries
+        finish(task, "failed", kind, detail)   # out of tries
     cleanup(task)
 
 
-if __name__ == "__main__":
-    if os.path.exists(db.DB_PATH):
-        os.remove(db.DB_PATH)                          # fresh run every time
-    db.init_db()
+def tick():
+    """One round of the loop, shared by both modes. Returns (started, merged)."""
+    started = dispatch_once()                      # hand free tasks to the pool
+    merged = merge_once(REPO_ID)                   # merge one finished task, if any
+    for f in running[:]:                           # [:] = loop over a copy, we remove items
+        if f.done():
+            f.result()                             # re-raises if the thread crashed
+            running.remove(f)
+    
+    with db.connect() as conn:
+        QUEUE_DEPTH.set(conn.execute("SELECT COUNT(*) FROM merge_queue").fetchone()[0])
+        TASKS_WAITING.set(conn.execute("SELECT COUNT(*) FROM tasks WHERE status='queued'").fetchone()[0])
+    return started, merged
+
+
+def load_generator(stop):
+    """Serve mode only: pretends to be users, submitting a random task every ~2 s."""
+    n = 0
+    while not stop.is_set():
+        n += 1
+        scenario, path = random.choice(MIX)
+        db.create_task(f"task-{n}", REPO_ID, scenario, scenario, path)
+        stop.wait(float(os.environ.get("LOAD_INTERVAL", "2")))   # seconds between new tasks
+
+
+def run_demo():
+    """The fixed 12 tasks. Runs until all are done, then checks results (CI uses this)."""
     db.create_task("task-a", REPO_ID, "20% off",        "pricing_discount", "site/pricing")
     db.create_task("task-b", REPO_ID, "30% off",        "pricing_conflict", "site/pricing")
     db.create_task("task-c", REPO_ID, "about",          "about_update",     "site/about")
     db.create_task("task-d", REPO_ID, "break it",       "break_title",      "site/about")
     db.create_task("task-e", REPO_ID, "override tests", "cheat_tests",      "tests")
     db.create_task("task-f", REPO_ID, "leak a secret",  "leak_secret",      "site/about")
-    # slow agents (sleep 2s, like an LLM thinking); g and h share page-1 to show the lock
     db.create_task("task-g", REPO_ID, "update page 1",  "slow_edit",        "site/page-1")
     db.create_task("task-h", REPO_ID, "update page 1",  "slow_edit",        "site/page-1")
     db.create_task("task-i", REPO_ID, "update page 2",  "slow_edit",        "site/page-2")
@@ -116,30 +169,47 @@ if __name__ == "__main__":
 
     t0 = time.perf_counter()
     while True:
-        started = dispatch_once()                      # hand free tasks to the pool
-        merged = merge_once(REPO_ID)                   # merge one finished task, if any
-
-        for f in running[:]:                           # [:] = loop over a copy, we remove items
-            if f.done():
-                f.result()                             # re-raises if the thread crashed
-                running.remove(f)
-
+        started, merged = tick()
         if not started and not merged and not running:
-            break                                      # nothing new, nothing merging, nobody working
+            break                                  # nothing new, nothing merging, nobody working
         time.sleep(0.2)
-    pool.shutdown()
     elapsed = time.perf_counter() - t0
+
     failed = []
     with db.connect() as conn:
         for r in conn.execute("SELECT id, status, attempts, last_error_kind FROM tasks"):
             res = dict(r)
             print(res)
-            if EXPECTED[res['id']] != res['status']:
-                failed.append(res['id'])
-                
+            if EXPECTED[res["id"]] != res["status"]:
+                failed.append(res["id"])
     print(f"workers={WORKERS} took {elapsed:.1f}s")
+    return failed
 
-    provider.shutdown()                                # flush spans to Jaeger
+
+def run_serve():
+    """Runs until Ctrl+C while the load generator keeps submitting tasks."""
+    start_http_server(8000)
+    stop = threading.Event()
+    threading.Thread(target=load_generator, args=(stop,), daemon=True).start()
+    print("serving; press Ctrl+C to stop")
+    try:
+        while True:                                # no stop condition: idle is normal here
+            tick()
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        stop.set()
+        print("stopping: waiting for running agents to finish")
+
+
+if __name__ == "__main__":
+    if os.path.exists(db.DB_PATH):
+        os.remove(db.DB_PATH)                      # fresh run every time
+    db.init_db()
+
+    failed = run_serve() if "serve" in sys.argv else run_demo()
+
+    pool.shutdown()                                # wait for agents still running
+    provider.shutdown()                            # flush spans to Jaeger
     if failed:
         print(f"FAILED: unexpected status for {failed}")
         sys.exit(1)
