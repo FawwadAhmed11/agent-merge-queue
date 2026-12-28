@@ -4,7 +4,7 @@
 
 A small system that lets many AI coding agents edit the same repo at once and still merge their work into `main` cleanly and safely.
 
-Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts.
+Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts. The same sandbox also runs on Kubernetes as a Job under gVisor with no network (`k8s/`); wiring the coordinator to that backend is the next step.
 
 ![architecture](docs/architecture.png)
 
@@ -32,6 +32,7 @@ Agents run in parallel, each on its own git worktree inside a gVisor sandbox wit
 | [gVisor](https://gvisor.dev/docs/user_guide/install/) (`runsc`) registered with Docker | optional; plain Docker works without it |
 | Python 3.10+ and git | the coordinator |
 | [gitleaks](https://github.com/gitleaks/gitleaks) v8.19+ | secret scanning in the policy gate (the gate fails closed if it's missing) |
+| [kind](https://kind.sigs.k8s.io) and kubectl | optional, for the Kubernetes sandbox (`k8s/`). Tested with kind v0.33.0 (K8s v1.37) and kubectl v1.38. |
 
 ### Quick start
 Run everything from the repo root.
@@ -77,6 +78,7 @@ coordinator/   run.py (loop), db.py, workspace.py, sandbox.py, collector.py,
                policy.py, merge_worker.py, gitutil.py, tracing.py
 agents/        scripted agents, one per scenario, plus run_tests.py
 scripts/       make_demo_repo.sh
+k8s/           kind + gVisor setup script, RuntimeClasses, NetworkPolicy, sandbox Job, network tests
 monitoring/    Prometheus + Grafana compose, scrape config, SLO + alert rules
 docs/          architecture diagram, monitoring screenshots
 .github/       CI workflow (runc + gVisor matrix)
@@ -95,7 +97,8 @@ docs/          architecture diagram, monitoring screenshots
 | Parallel agents corrupt shared state | Each agent has its own worktree; worktree add/remove holds a lock; SQLite in WAL mode with a busy timeout; merges stay single-writer; crashes inside pool threads are re-raised, not swallowed | 12 tasks with 4 workers: `main` is one straight line of 9 commits; the failed and rejected tasks never reach it |
 | Agent runs forever | `timeout` + `docker kill` | Agent that sleeps forever, `timeout=3` → `(-1, 'timeout')` after 3 s |
 | Fork bomb | `--pids-limit`, CPU/mem caps | Spawning 500 processes: runc with `--pids-limit=20` stops at 19 (`EAGAIN`). Under gVisor the limit counts gVisor's **host threads**, not guest processes: `--pids-limit=128` stops at 49, `256` at 113 (reported as `ENOMEM`), and `20` is too low for gVisor to boot. |
-| Agent exfiltrates data | `--network=none` | `urlopen('http://example.com')` inside the sandbox → `Temporary failure in name resolution` |
+| Agent exfiltrates data | Docker: `--network=none`. Kubernetes: RuntimeClass `gvisor-nonet` (gVisor started with no network stack), plus a default-deny NetworkPolicy as a second layer | Docker: `urlopen('http://example.com')` → `Temporary failure in name resolution`. Kubernetes: a default-deny NetworkPolicy **alone leaked at pod startup** (first connection by IP got out, blocked 5 s later); with `gvisor-nonet`, blocked from the first instant, 3 of 3 runs, with the policy removed. See [Kubernetes sandbox](#kubernetes-sandbox-kind--gvisor). |
+| Agent uses the cluster's credentials | `automountServiceAccountToken: false` on the sandbox Job, so no K8s API token is mounted in the pod | By design; not separately tested |
 | Paths with spaces, shell injection | All subprocess calls use argument lists, SQL uses `?` placeholders | Developed and run from a path containing a space (`.../AI Dev/...`) |
 
 ## Numbers
@@ -145,6 +148,44 @@ Serve mode keeps the system busy: a load generator submits a task every `LOAD_IN
 
 4. **Leading vs. lagging.** The backlog gauge rises as soon as arrivals outpace completions; the latency SLI only drops once tasks have already waited 60 s. So `TasksBackingUp` is the early warning and the SLO page is the backstop. The SLO caught the overload even when my internal metric was wrong, which is why it's the one that pages.
 
+## Kubernetes sandbox (kind + gVisor)
+
+The same sandbox, run as a Kubernetes Job instead of `docker run`, on a local [kind](https://kind.sigs.k8s.io) cluster inside the Lima VM.
+
+```bash
+./k8s/setup-kind-gvisor.sh      # cluster + gVisor in the node + RuntimeClasses + deny-all policy
+```
+
+kind's node is itself a container with its own containerd, so the script copies gVisor into it (`runsc`, its containerd shim, and the `gvisor-bin/` folder holding the Sentry) and registers two runtimes. It also mounts the project's parent folder into the node at the same path, so the worktrees the coordinator creates are visible to pods.
+
+**How the Docker flags map to the Job** (`k8s/sandbox-job.yaml`):
+
+| `docker run` | Kubernetes |
+|---|---|
+| `--runtime=runsc` + `--network=none` | `runtimeClassName: gvisor-nonet` |
+| `--memory`, `--cpus` | `resources.limits` |
+| `--read-only`, `--user` | `securityContext` (`readOnlyRootFilesystem`, `runAsUser`) |
+| `--tmpfs /tmp` | `emptyDir` with `medium: Memory` |
+| `-v` mounts, `.git` pointer `:ro` | `hostPath` volumes, `.git` mounted `readOnly` |
+| `timeout` + `docker kill` | `activeDeadlineSeconds` |
+| `--pids-limit` | No per-pod setting; it's a node-level kubelet setting |
+| (no equivalent) | `automountServiceAccountToken: false`: no K8s API token inside the sandbox |
+
+**Results:**
+- A pod with `runtimeClassName: gvisor` reports kernel `4.19.0-gvisor`, so its syscalls go to gVisor, not the node's kernel.
+- If gVisor's Sentry binary is missing, the pod never starts (`ContainerCreating`, `sidecar "gvisor_sentry" not usable`). gVisor fails closed rather than falling back to the host kernel.
+- The `slow_edit` agent ran as a Job under `gvisor-nonet` and made the same edit in the worktree as the Docker version.
+
+**Finding: a NetworkPolicy alone leaks at startup.** `k8s/net-test.yaml` tries a raw TCP connect by IP and a DNS lookup, right at start and again 5 s later:
+
+| Setup | At start | After 5 s |
+|---|---|---|
+| No policy | IP reachable, DNS reachable | IP reachable, DNS reachable |
+| Default-deny NetworkPolicy | **IP reachable, DNS reachable** (2 runs: the first connection got out) | IP blocked, DNS blocked |
+| `gvisor-nonet`, no policy | IP blocked, DNS blocked | IP blocked, DNS blocked (3 of 3 runs) |
+
+The policy is enforced by the network plugin (kindnet) after it notices the new pod, and the pod starts running before that finishes. For short-lived sandboxes running untrusted code, the first second is exactly when it matters. So isolation comes from the runtime (`gvisor-nonet` has no network stack at all) and the NetworkPolicy stays as a second layer. When a real agent needs to reach a model API (next steps), the plan is an init container that holds the agent back until the policy is verifiably active.
+
 ## Design tradeoffs
 
 **SQLite, not Kafka.** One host, a handful of merges per hour, and I need to query state ("why did task-d fail?"), which a table does well and a log doesn't. With multiple coordinator hosts I'd move to Postgres (`SELECT … FOR UPDATE SKIP LOCKED`) or SQS FIFO grouped by repo, since the merge queue needs per-repo ordering more than raw throughput.
@@ -162,12 +203,14 @@ Serve mode keeps the system busy: a load generator submits a task every `LOAD_IN
 ## Limitations
 
 - Single host and single repo (the data model already carries `repo_id`).
+- The Kubernetes sandbox works on a single-node kind cluster, but the coordinator doesn't use it yet: `run_agent` still calls `docker run`.
 - Scripted agents and a toy test suite stand in for a real LLM and a real build pipeline.
 - Benchmarks are small samples on an Apple Silicon Mac inside a Lima VM.
 - The overload numbers come from one run of a synthetic task mix, with heavy contention on 7 paths.
 
 ## What I'd do next
 
+- **Kubernetes backend in the coordinator:** `SANDBOX_RUNTIME=k8s` makes `run_agent` create a Job per task, wait for it, read its logs and delete it; then Terraform for the same setup on EKS (VPC, IAM, Secrets Manager, a gVisor node group).
 - **Backpressure:** reject or delay new tasks when `tasks_waiting_for_lock` is high, instead of letting the backlog grow without limit.
 - **Shorter lock holds:** lock finer-grained paths, or release a lock once the change is in the merge queue, since that's where contention actually showed up.
 - **Merge trains:** test several queued changes together to raise per-repo merge throughput. The overload test showed merging isn't the bottleneck yet, so this comes after lock contention is fixed.
