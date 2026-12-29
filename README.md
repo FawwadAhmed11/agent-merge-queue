@@ -4,7 +4,7 @@
 
 A small system that lets many AI coding agents edit the same repo at once and still merge their work into `main` cleanly and safely.
 
-Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts. The same sandbox also runs on Kubernetes as a Job under gVisor with no network (`k8s/`); wiring the coordinator to that backend is the next step.
+Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts. With `SANDBOX_RUNTIME=k8s`, every sandbox runs as a Kubernetes Job under gVisor with no network instead (`k8s/`).
 
 ![architecture](docs/architecture.png)
 
@@ -45,6 +45,7 @@ docker run -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:lat
 
 ./scripts/make_demo_repo.sh                          # creates ../demo-site (the repo agents edit)
 SANDBOX_RUNTIME=runsc python3 -m coordinator.run     # omit SANDBOX_RUNTIME for plain Docker
+SANDBOX_RUNTIME=k8s python3 -m coordinator.run       # sandboxes as K8s Jobs (run ./k8s/setup-kind-gvisor.sh first)
 WORKERS=1 python3 -m coordinator.run                 # compare: one agent at a time (default is 4)
 ```
 
@@ -150,7 +151,7 @@ Serve mode keeps the system busy: a load generator submits a task every `LOAD_IN
 
 ## Kubernetes sandbox (kind + gVisor)
 
-The same sandbox, run as a Kubernetes Job instead of `docker run`, on a local [kind](https://kind.sigs.k8s.io) cluster inside the Lima VM.
+The same sandbox, run as a Kubernetes Job instead of `docker run`, on a local [kind](https://kind.sigs.k8s.io) cluster inside the Lima VM. With `SANDBOX_RUNTIME=k8s`, the coordinator uses it for every sandbox run.
 
 ```bash
 ./k8s/setup-kind-gvisor.sh      # cluster + gVisor in the node + RuntimeClasses + deny-all policy
@@ -186,6 +187,26 @@ kind's node is itself a container with its own containerd, so the script copies 
 
 The policy is enforced by the network plugin (kindnet) after it notices the new pod, and the pod starts running before that finishes. For short-lived sandboxes running untrusted code, the first second is exactly when it matters. So isolation comes from the runtime (`gvisor-nonet` has no network stack at all) and the NetworkPolicy stays as a second layer. When a real agent needs to reach a model API (next steps), the plan is an init container that holds the agent back until the policy is verifiably active.
 
+### The coordinator on Kubernetes
+
+`run_agent` is the only function that knows how a sandbox runs. With `SANDBOX_RUNTIME=k8s` it calls `run_agent_k8s`, which:
+
+1. fills in the Job template (`k8s/sandbox-job.yaml`) with the task's worktree, scenario, path, user id and timeout,
+2. creates the Job (`kubectl apply -f -`, from memory, no file written),
+3. polls the Job's status once a second until it has a `Complete` or `Failed` condition,
+4. reads the agent's output (`kubectl logs`), then deletes the Job,
+5. returns `(exit code, output)` in the same shape as the Docker version: `0` for complete, `-1, "timeout"` for `DeadlineExceeded`, `1` for any other failure.
+
+The rest of the coordinator didn't change. The pre-test and merge-time test are sandbox runs too, so they also run as Jobs.
+
+**Results:** the same 12 results as Docker (9 merged, `task-d` failed after 3 attempts with `pretest_fail`, `task-e`/`task-f` rejected by policy).
+
+| Backend (4 workers, gVisor) | 12 tasks | Per sandbox start |
+|---|---|---|
+| Docker | 8.4 s | ~0.2 s |
+| Kubernetes Jobs (kind) | 44.3 s | ~3 s |
+
+Each Job pays about 3 s before the agent runs: the Job controller creates a pod, the scheduler places it, the kubelet sets up its network and volumes, and gVisor boots. The run starts about 35 sandboxes, and the 9 merge-time tests run one at a time, so roughly 27 s is cold starts paid in series. On Kubernetes, sandbox start time becomes the bottleneck; the fix is a warm pool of ready sandboxes or snapshot restore.
 ## Design tradeoffs
 
 **SQLite, not Kafka.** One host, a handful of merges per hour, and I need to query state ("why did task-d fail?"), which a table does well and a log doesn't. With multiple coordinator hosts I'd move to Postgres (`SELECT … FOR UPDATE SKIP LOCKED`) or SQS FIFO grouped by repo, since the merge queue needs per-repo ordering more than raw throughput.
@@ -193,6 +214,8 @@ The policy is enforced by the network plugin (kindnet) after it notices the new 
 **One merge worker per repo.** `--ff-only` only succeeds if nothing lands on `main` between rebase and merge, so merges into one repo must be serialized. That's intentional, not a POC shortcut. The cost: throughput per repo ≈ 1 / (rebase + test time). Scale comes from parallel repos, and within a repo from batching (merge trains).
 
 **The host commits, not the agent.** `.git` contains things git *executes* (hooks, config like `core.fsmonitor`, the worktree pointer). The agent only gets plain files, the pointer is mounted read-only, and the host commits with hooks disabled.
+
+**kubectl, not the Kubernetes Python client.** The K8s backend shells out to `kubectl`, the same way the Docker backend shells out to `docker`. Every step is a command I can rerun by hand to debug. The client library would avoid a process per call and could watch Job status instead of polling every second; that's the production version.
 
 **gVisor, not Firecracker.** gVisor needs no KVM, so it runs in my Lima VM and on ordinary cloud nodes, and costs about +35 ms per sandbox start. Its cost shows up on syscall-heavy work. Firecracker gives a stronger boundary (its own kernel per VM) and fast snapshot restore, but needs KVM and more plumbing. The sandbox sits behind one function (`run_agent`), so swapping in Firecracker or a hosted provider like E2B only changes that function.
 
@@ -203,22 +226,32 @@ The policy is enforced by the network plugin (kindnet) after it notices the new 
 ## Limitations
 
 - Single host and single repo (the data model already carries `repo_id`).
-- The Kubernetes sandbox works on a single-node kind cluster, but the coordinator doesn't use it yet: `run_agent` still calls `docker run`.
+- The Kubernetes backend runs on a single-node local kind cluster; worktrees reach pods through `hostPath` mounts, which only works when the coordinator and the node share a disk. A multi-node cluster would need the agent to receive and return files another way (for example, upload and download, like the planned E2B backend).
+- Job status is polled once a second, which adds up to a second per sandbox run.
 - Scripted agents and a toy test suite stand in for a real LLM and a real build pipeline.
 - Benchmarks are small samples on an Apple Silicon Mac inside a Lima VM.
 - The overload numbers come from one run of a synthetic task mix, with heavy contention on 7 paths.
 
-## What I'd do next
+## Roadmap
 
-- **Kubernetes backend in the coordinator:** `SANDBOX_RUNTIME=k8s` makes `run_agent` create a Job per task, wait for it, read its logs and delete it; then Terraform for the same setup on EKS (VPC, IAM, Secrets Manager, a gVisor node group).
-- **Backpressure:** reject or delay new tasks when `tasks_waiting_for_lock` is high, instead of letting the backlog grow without limit.
-- **Shorter lock holds:** lock finer-grained paths, or release a lock once the change is in the merge queue, since that's where contention actually showed up.
-- **Merge trains:** test several queued changes together to raise per-repo merge throughput. The overload test showed merging isn't the bottleneck yet, so this comes after lock contention is fixed.
-- **Multi-host:** shard merge queues by repo, one merger per repo via a lease; the final `git push` is a compare-and-swap, so a race causes a retry, never a bad merge.
-- **Retry only retryable errors:** conflicts and flaky tests retry; deterministic test failures go back to the agent with the error output.
-- **One trace per task:** store the trace context in the DB so dispatch, merge and retries share one timeline.
-- **Real agent:** needs network to the model API → egress allowlist + host-side proxy that injects the API key (no credentials inside the sandbox).
-- **Real pipeline:** pre-baked image with project deps (pytest/npm) so builds and tests run with `--network=none`.
-- **E2B backend:** a second `run_agent` implementation (upload files without `.git`, run, download changes), selected with `SANDBOX_RUNTIME=e2b`.
-- **Crash safety:** keep the merge-queue row until the merge finishes, so a crashed worker can't strand a task in `merging`.
-- **Scope check:** reject diffs that touch files outside the task's locked path.
+Checked items are built and tested; the rest are next, roughly in order.
+
+- [x] **Parallel agents:** a thread pool runs agents at once while merges stay serial (12 tasks: 20.1 s → 8.4 s with 4 workers). See [Numbers](#numbers).
+- [x] **Pre-test before the merge queue:** broken changes are caught in parallel, in a fresh sandbox, and never enter the serial queue.
+- [x] **CI on both runtimes:** every push runs all 12 scenarios under runc and gVisor and fails on any wrong result.
+- [x] **Metrics, SLO and alerts:** Prometheus metrics, a 95%-within-60 s SLO, and an overload test that found the real bottleneck (path-lock contention). See [Metrics, SLO and an overload test](#metrics-slo-and-an-overload-test).
+- [x] **Kubernetes sandbox:** gVisor RuntimeClass on kind, with a no-network runtime after finding that a NetworkPolicy alone leaks at pod startup. See [Kubernetes sandbox](#kubernetes-sandbox-kind--gvisor).
+- [x] **Kubernetes backend:** `SANDBOX_RUNTIME=k8s` runs every sandbox as a Job, with the same 12 results. See [The coordinator on Kubernetes](#the-coordinator-on-kubernetes).
+- [ ] **Terraform on EKS:** the same setup on AWS (VPC, IAM, Secrets Manager, a gVisor node group), applied and destroyed.
+- [ ] **Faster K8s sandbox starts:** a warm pool of ready pods, and watching Job status instead of polling.
+- [ ] **Backpressure:** reject or delay new tasks when `tasks_waiting_for_lock` is high, instead of letting the backlog grow without limit.
+- [ ] **Shorter lock holds:** lock finer-grained paths, or release a lock once the change is in the merge queue, since that's where contention actually showed up.
+- [ ] **Merge trains:** test several queued changes together to raise per-repo merge throughput. The overload test showed merging isn't the bottleneck yet, so this comes after lock contention is fixed.
+- [ ] **Multi-host:** shard merge queues by repo, one merger per repo via a lease; the final `git push` is a compare-and-swap, so a race causes a retry, never a bad merge.
+- [ ] **Retry only retryable errors:** conflicts and flaky tests retry; deterministic test failures go back to the agent with the error output.
+- [ ] **One trace per task:** store the trace context in the DB so dispatch, merge and retries share one timeline.
+- [ ] **Real agent:** needs network to the model API → egress allowlist + host-side proxy that injects the API key (no credentials inside the sandbox).
+- [ ] **Real pipeline:** pre-baked image with project deps (pytest/npm) so builds and tests run with `--network=none`.
+- [ ] **E2B backend:** a second `run_agent` implementation (upload files without `.git`, run, download changes), selected with `SANDBOX_RUNTIME=e2b`.
+- [ ] **Crash safety:** keep the merge-queue row until the merge finishes, so a crashed worker can't strand a task in `merging`.
+- [ ] **Scope check:** reject diffs that touch files outside the task's locked path.

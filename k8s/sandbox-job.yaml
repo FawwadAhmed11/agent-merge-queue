@@ -1,12 +1,13 @@
 # One agent run as a K8s Job: the K8s version of sandbox.py's `docker run`.
-# __ROOT__, __TASK__, __UID__ are filled in by sed when applying (see README).
+# Placeholders (__JOB__, __AGENTS__, __ROOT__, __TASK__, __UID__, __SCENARIO__, __PATH__, __TIMEOUT__)
+# are filled in by coordinator/sandbox.py (or by sed, for a manual run).
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: agent-__TASK__
+  name: __JOB__
 spec:
   backoffLimit: 0                    # don't retry: the coordinator decides retries
-  activeDeadlineSeconds: 60          # = timeout + docker kill
+  activeDeadlineSeconds: __TIMEOUT__ # = timeout + docker kill
   template:
     metadata:
       labels:
@@ -21,11 +22,11 @@ spec:
       containers:
         - name: agent
           image: python:3.12-slim
-          command: ["python", "/agents/slow_edit.py"]
+          command: ["python", "/agents/__SCENARIO__.py"]
           workingDir: /workspace     # = -w /workspace
           env:
             - name: TASK_PATH
-              value: site/page-1
+              value: "__PATH__"
           resources:
             limits: {memory: "256Mi", cpu: "500m"}   # = --memory=256m --cpus=0.5
           securityContext:
@@ -42,6 +43,6 @@ spec:
         - name: gitptr
           hostPath: {path: __ROOT__/workspaces/__TASK__/.git, type: File}
         - name: agents
-          hostPath: {path: __ROOT__/agent-merge-queue/agents, type: Directory}
+          hostPath: {path: __AGENTS__, type: Directory}
         - name: tmp
           emptyDir: {medium: Memory}
