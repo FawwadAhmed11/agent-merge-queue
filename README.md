@@ -4,7 +4,7 @@
 
 A small system that lets many AI coding agents edit the same repo at once and still merge their work into `main` cleanly and safely.
 
-Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts. With `SANDBOX_RUNTIME=k8s`, every sandbox runs as a Kubernetes Job under gVisor with no network instead (`k8s/`).
+Agents run in parallel, each on its own git worktree inside a gVisor sandbox with no network. The host turns the agent's edits into a commit, a policy gate checks it, and a single merge worker rebases, re-tests and fast-forwards it into `main`. Every step is traced with OpenTelemetry, and a serve mode exports Prometheus metrics with an SLO and alerts. With `SANDBOX_RUNTIME=k8s`, every sandbox runs as a Kubernetes Job under gVisor with no network instead (`k8s/`). Terraform (`infra/`) builds the same sandbox setup on AWS EKS: private network, gVisor nodes, and a secret only one pod can read.
 
 ![architecture](docs/architecture.png)
 
@@ -32,6 +32,7 @@ Agents run in parallel, each on its own git worktree inside a gVisor sandbox wit
 | [gVisor](https://gvisor.dev/docs/user_guide/install/) (`runsc`) registered with Docker | optional; plain Docker works without it |
 | Python 3.10+ and git | the coordinator |
 | [gitleaks](https://github.com/gitleaks/gitleaks) v8.19+ | secret scanning in the policy gate (the gate fails closed if it's missing) |
+| Terraform 1.6+ and the AWS CLI | optional, for the EKS setup (`infra/`). Tested with Terraform 1.15 and an IAM user with admin rights. |
 | [kind](https://kind.sigs.k8s.io) and kubectl | optional, for the Kubernetes sandbox (`k8s/`). Tested with kind v0.33.0 (K8s v1.37) and kubectl v1.38. |
 
 ### Quick start
@@ -79,6 +80,7 @@ coordinator/   run.py (loop), db.py, workspace.py, sandbox.py, collector.py,
                policy.py, merge_worker.py, gitutil.py, tracing.py
 agents/        scripted agents, one per scenario, plus run_tests.py
 scripts/       make_demo_repo.sh
+infra/         Terraform: budget alert (infra/), and VPC + EKS + gVisor nodes + secret (infra/eks/)
 k8s/           kind + gVisor setup script, RuntimeClasses, NetworkPolicy, sandbox Job, network tests
 monitoring/    Prometheus + Grafana compose, scrape config, SLO + alert rules
 docs/          architecture diagram, monitoring screenshots
@@ -100,6 +102,7 @@ docs/          architecture diagram, monitoring screenshots
 | Fork bomb | `--pids-limit`, CPU/mem caps | Spawning 500 processes: runc with `--pids-limit=20` stops at 19 (`EAGAIN`). Under gVisor the limit counts gVisor's **host threads**, not guest processes: `--pids-limit=128` stops at 49, `256` at 113 (reported as `ENOMEM`), and `20` is too low for gVisor to boot. |
 | Agent exfiltrates data | Docker: `--network=none`. Kubernetes: RuntimeClass `gvisor-nonet` (gVisor started with no network stack), plus a default-deny NetworkPolicy as a second layer | Docker: `urlopen('http://example.com')` → `Temporary failure in name resolution`. Kubernetes: a default-deny NetworkPolicy **alone leaked at pod startup** (first connection by IP got out, blocked 5 s later); with `gvisor-nonet`, blocked from the first instant, 3 of 3 runs, with the policy removed. See [Kubernetes sandbox](#kubernetes-sandbox-kind--gvisor). |
 | Agent uses the cluster's credentials | `automountServiceAccountToken: false` on the sandbox Job, so no K8s API token is mounted in the pod | By design; not separately tested |
+| A pod reads secrets it shouldn't | EKS Pod Identity: one IAM role that can read one secret, linked to one service account; pods get short-lived credentials, no keys in images | On EKS: the `secret-reader` pod read the secret; the same command under the `default` service account got `NoCredentials` (it couldn't fall back to the node's role either) |
 | Paths with spaces, shell injection | All subprocess calls use argument lists, SQL uses `?` placeholders | Developed and run from a path containing a space (`.../AI Dev/...`) |
 
 ## Numbers
@@ -207,6 +210,44 @@ The rest of the coordinator didn't change. The pre-test and merge-time test are 
 | Kubernetes Jobs (kind) | 44.3 s | ~3 s |
 
 Each Job pays about 3 s before the agent runs: the Job controller creates a pod, the scheduler places it, the kubelet sets up its network and volumes, and gVisor boots. The run starts about 35 sandboxes, and the 9 merge-time tests run one at a time, so roughly 27 s is cold starts paid in series. On Kubernetes, sandbox start time becomes the bottleneck; the fix is a warm pool of ready sandboxes or snapshot restore.
+
+## Terraform on AWS (EKS)
+
+`infra/` holds two separate Terraform projects, each with its own state:
+
+- `infra/`: a $10/month AWS budget alert. It stays up, so a forgotten cluster can't run up a bill unnoticed.
+- `infra/eks/`: everything that costs money, applied for a test session and then destroyed.
+
+| File | What it builds |
+|---|---|
+| `vpc.tf` | VPC across 2 AZs: private subnets for nodes (no public IPs), public subnets only for a single NAT gateway (cheaper than one per AZ, at the cost of outbound access if that AZ fails) |
+| `eks.tf` | EKS 1.36 in the private subnets; API reachable only from my IP; one `t3.medium` Amazon Linux 2023 node group whose boot script installs gVisor (same download and checksum as CI) and registers the `runsc` and `runsc-nonet` runtimes with containerd |
+| `secrets.tf` | A Secrets Manager secret, an IAM role that can read only that secret, and a Pod Identity association linking it to one service account |
+
+```bash
+cd infra && terraform apply                        # budget, once
+cd eks && terraform apply                          # ~15 min, 61 resources
+aws eks update-kubeconfig --region us-east-2 --name amq
+kubectl apply -f ../../k8s/runtimeclass.yaml -f ../../k8s/runtimeclass-nonet.yaml
+terraform destroy                                  # same session
+```
+
+**Results on EKS:**
+
+| Check | Result |
+|---|---|
+| Node placement | Private subnet (`10.0.1.x`), no external IP |
+| gVisor installed by Terraform at boot | Node kernel `6.18.65-…amzn2023`; a `gvisor` pod reports `4.19.0-gvisor` |
+| No-network runtime | `net-test-nonet`: IP and DNS blocked, at start and after 5 s |
+| Scoped secret access | `secret-reader` service account: got the secret. `default` service account: `NoCredentials` |
+| Cost | About $0.20/hour while up (EKS control plane $0.10/hour, plus NAT gateway and one node); destroyed the same session |
+
+**Notes:**
+- The deny-all NetworkPolicy isn't applied on EKS: the default VPC CNI doesn't enforce NetworkPolicies unless that's turned on, so it would block nothing, silently. The `gvisor-nonet` runtime doesn't depend on the network plugin, which is why it's the primary layer.
+- The Kubernetes version must be pinned: with it unset, the EKS module's node group can't compute its plan.
+- After `terraform destroy`, the tag search (`resourcegroupstaggingapi`) still listed deleted subnets and a NAT gateway for a while; each service's own API (`describe-vpcs`, `describe-nat-gateways`, …) confirmed they were gone. The KMS key goes to `PendingDeletion` rather than being deleted at once.
+- The coordinator doesn't run against EKS yet. Its worktrees live on the machine running it, and an EKS node can't `hostPath`-mount them (see Limitations).
+
 ## Design tradeoffs
 
 **SQLite, not Kafka.** One host, a handful of merges per hour, and I need to query state ("why did task-d fail?"), which a table does well and a log doesn't. With multiple coordinator hosts I'd move to Postgres (`SELECT … FOR UPDATE SKIP LOCKED`) or SQS FIFO grouped by repo, since the merge queue needs per-repo ordering more than raw throughput.
@@ -226,6 +267,7 @@ Each Job pays about 3 s before the agent runs: the Job controller creates a pod,
 ## Limitations
 
 - Single host and single repo (the data model already carries `repo_id`).
+- On EKS, only the infrastructure and sandbox isolation are proven (gVisor, no network, scoped secrets); the coordinator's tasks don't run there yet.
 - The Kubernetes backend runs on a single-node local kind cluster; worktrees reach pods through `hostPath` mounts, which only works when the coordinator and the node share a disk. A multi-node cluster would need the agent to receive and return files another way (for example, upload and download, like the planned E2B backend).
 - Job status is polled once a second, which adds up to a second per sandbox run.
 - Scripted agents and a toy test suite stand in for a real LLM and a real build pipeline.
@@ -242,7 +284,8 @@ Checked items are built and tested; the rest are next, roughly in order.
 - [x] **Metrics, SLO and alerts:** Prometheus metrics, a 95%-within-60 s SLO, and an overload test that found the real bottleneck (path-lock contention). See [Metrics, SLO and an overload test](#metrics-slo-and-an-overload-test).
 - [x] **Kubernetes sandbox:** gVisor RuntimeClass on kind, with a no-network runtime after finding that a NetworkPolicy alone leaks at pod startup. See [Kubernetes sandbox](#kubernetes-sandbox-kind--gvisor).
 - [x] **Kubernetes backend:** `SANDBOX_RUNTIME=k8s` runs every sandbox as a Job, with the same 12 results. See [The coordinator on Kubernetes](#the-coordinator-on-kubernetes).
-- [ ] **Terraform on EKS:** the same setup on AWS (VPC, IAM, Secrets Manager, a gVisor node group), applied and destroyed.
+- [x] **Terraform on EKS:** VPC with private subnets, EKS with gVisor nodes, and a secret only one pod can read, applied and destroyed. See [Terraform on AWS](#terraform-on-aws-eks).
+- [ ] **Coordinator on EKS:** send each worktree to the sandbox pod and copy the changes back, instead of `hostPath` mounts, so tasks can run on a real multi-node cluster.
 - [ ] **Faster K8s sandbox starts:** a warm pool of ready pods, and watching Job status instead of polling.
 - [ ] **Backpressure:** reject or delay new tasks when `tasks_waiting_for_lock` is high, instead of letting the backlog grow without limit.
 - [ ] **Shorter lock holds:** lock finer-grained paths, or release a lock once the change is in the merge queue, since that's where contention actually showed up.

@@ -1,3 +1,7 @@
 .venv/
 coordinator.db*
 __pycache__/
+**/.terraform/
+*.tfstate*
+*.tfvars
+*.plan
