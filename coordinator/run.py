@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from coordinator import db, workspace, sandbox, collector, merge_worker, policy
 from coordinator.tracing import tracer, provider
+from coordinator import harness
+from coordinator.prompts import PROMPTS
 
 REPO_ID = "demo-site"
 WORKERS = int(os.environ.get("WORKERS", "4"))   # how many agents run at once
@@ -40,14 +42,20 @@ MIX = [
 
 def agent_phase(t, wt):
     """Everything one agent needs after its worktree exists. Runs in a pool thread."""
-    with tracer.start_as_current_span(
-            "dispatch", attributes={"task.id": t["id"], "repo.id": t["repo_id"]}):
-        with tracer.start_as_current_span("sandbox.run"):
-            code, out = sandbox.run_agent(t["id"], wt, t["scenario"], t["path"])
+    with tracer.start_as_current_span("dispatch", attributes={"task.id": t["id"], "repo.id": t["repo_id"]}):
+        with tracer.start_as_current_span("sandbox.run") as span:
+            if t["scenario"] == "llm":
+                code, out, usage = harness.run_agent_llm(t["id"], wt, PROMPTS[t["id"]], t["path"])
+                print(f"[{t['id']}] {usage} {out}")
+                span.set_attribute("llm.turns", usage["turns"])
+                span.set_attribute("llm.input_tokens", usage["input_tokens"])
+                span.set_attribute("llm.output_tokens", usage["output_tokens"])
+            else:
+                code, out = sandbox.run_agent(t["id"], wt, t["scenario"], t["path"])
             if code != 0:
                 handle_failure(t, "agent_error", out)
                 return
-
+            
         with tracer.start_as_current_span("collector"):
             if collector.collect(t["id"], wt) is None:
                 handle_failure(t, "no_changes", "")
@@ -201,12 +209,38 @@ def run_serve():
         print("stopping: waiting for running agents to finish")
 
 
+def run_llm_demo():
+    """Real-model tasks. Needs API credentials, so it's not part of CI."""
+    db.create_task("task-l1", REPO_ID,
+                   "Add a footer with the text Contact us to the pricing page. Keep the tests passing.",
+                   "llm", "site/pricing")
+    db.create_task("task-l2", REPO_ID, "footer pricing + page-1", "llm", "site/pricing")
+    while True:
+        started, merged = tick() 
+        if not started and not merged and not running:
+            break
+        time.sleep(0.2)
+        
+    with db.connect() as conn:
+        for r in conn.execute("SELECT id, status, attempts, last_error_kind FROM tasks"):
+            res = dict(r)
+            print(res)
+        return []
+
+    
+    
+
 if __name__ == "__main__":
     if os.path.exists(db.DB_PATH):
         os.remove(db.DB_PATH)                      # fresh run every time
     db.init_db()
 
-    failed = run_serve() if "serve" in sys.argv else run_demo()
+    if "serve" in sys.argv:
+        failed = run_serve()
+    elif "llm" in sys.argv:
+        failed = run_llm_demo()
+    else:
+        failed = run_demo()
 
     pool.shutdown()                                # wait for agents still running
     provider.shutdown()                            # flush spans to Jaeger
